@@ -1,6 +1,6 @@
 import uuid
 from typing import Dict, Any, List
-from fastapi import APIRouter, Depends, Query, HTTPException,status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException,status
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,6 +55,7 @@ async def create_scan(
 async def update_scan(
     scan_id: UUID,
     scan_data: ScanUpdate,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -63,7 +64,7 @@ async def update_scan(
     service = ScanService(db)
     
     
-    updated_scan = await service.update_scan_location(scan_id, scan_data)
+    updated_scan = await service.update_scan_location(scan_id, scan_data, background_tasks)
     
     if not updated_scan:
         raise HTTPException(
@@ -78,11 +79,12 @@ async def update_scan(
 async def update_scan_location(
     scan_id: UUID,
     location_data: ScanLocationUpdate,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     """Público: guarda las coordenadas GPS del escaneo creado al abrir el QR."""
     service = ScanService(db)
-    return await service.update_scan_location(scan_id, location_data)
+    return await service.update_scan_location(scan_id, location_data, background_tasks)
 
 @router.get("", response_model=PaginatedResponse[ScanLocation])
 async def get_all_scans(

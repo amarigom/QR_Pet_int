@@ -8,6 +8,8 @@ import asyncio
 
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
 import app.models
 
 
@@ -52,6 +54,14 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
         debug=settings.DEBUG,
     )
+    @application.exception_handler(RedisError)
+    async def rate_limit_storage_error(request, exc):
+        logger.error("Error de conexión al almacenamiento del limitador (%s)", type(exc).__name__)
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "Protección de autenticación no disponible"},
+            headers={"Retry-After": "30"},
+        )
     static_directory = settings.BASE_DIR / "static"
     static_directory.mkdir(parents=True, exist_ok=True)
     application.mount("/static", StaticFiles(directory=static_directory), name="static")

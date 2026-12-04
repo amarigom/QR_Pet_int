@@ -9,6 +9,7 @@ from app.schemas.user import UserCreate, UserLogin, TokenResponse, UserResponse,
 
 # 2. Core y Seguridad
 from app.core.database import get_db
+from app.core.rate_limit import check_auth_rate_limit
 from app.api.v1.dependencies import get_current_user
 from fastapi import Body
 from app.services.auth_service import AuthService
@@ -32,7 +33,8 @@ async def activate_account(
 
 @router.post("/register", response_model=AuthRegisterResponse, status_code=status.HTTP_201_CREATED)
 async def register(
-    user_data: UserCreate, 
+    user_data: UserCreate,
+    rate_limit: None = Depends(check_auth_rate_limit),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -54,6 +56,7 @@ async def register(
     }
 @router.post("/login", response_model=TokenResponse)
 async def login(
+    rate_limit: None = Depends(check_auth_rate_limit),
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: AsyncSession = Depends(get_db)
 ):

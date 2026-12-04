@@ -1,5 +1,34 @@
 # QR Pet Backend
 
+## Ubicación de escaneos
+
+Al actualizar un escaneo, `PATCH /api/v1/scans/{id}/location` guarda las
+coordenadas y `PUT /api/v1/scans/{id}` actualiza los datos del encontrador.
+Después de confirmar los cambios, se ejecutan en segundo plano la
+geocodificación de las coordenadas recibidas y, si hay mensaje o teléfono,
+la notificación al correo del dueño. Estas tareas se ejecutan en el proceso
+del servidor y pueden perderse si se detiene antes de completarlas.
+
+## Pruebas de escaneos
+
+Desde el directorio del backend, ejecutá `python -m pytest tests/test_scans.py`.
+Estas pruebas simulan la base de datos y los servicios secundarios.
+
+La integración PostgreSQL usa una base de QA existente con las migraciones
+aplicadas. Configurá `TEST_DATABASE_URL` con una URL `postgresql+asyncpg` de
+QA, nunca de producción. Solo con autorización explícita, ejecutá:
+
+```powershell
+$env:RUN_SCAN_QA_TESTS = "1"
+python -m pytest tests/test_scans_postgres.py
+Remove-Item Env:RUN_SCAN_QA_TESTS
+```
+
+La prueba usa datos ficticios en una transacción revertida, verifica que no
+queden registros y no ejecuta geocodificación ni envía correos. Sin la variable
+de autorización, se omite. La base configurada para la aplicación puede ser la
+misma que QA: comprobalo antes de ejecutar la integración.
+
 ## Listados de códigos QR
 
 La lista administrativa `GET /api/v1/qr` admite `page`, `limit`, `search` y `assignment`.

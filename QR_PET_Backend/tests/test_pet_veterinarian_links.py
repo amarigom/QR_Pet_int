@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql
 
 from app.core.constants import UserRole
+from app.models.qr import QRType
 from app.repositories.pet_repository import PetRepository
 from app.repositories.turno_repository import TurnoRepository
 from app.repositories.veterinarian_dashboard_repository import (
@@ -312,8 +313,12 @@ async def test_paginated_medical_history_only_queries_current_veterinarian_recor
 @pytest.mark.asyncio
 async def test_retired_qr_cannot_be_reactivated_when_pet_has_another_active_qr():
     pet_id = uuid4()
-    retired_qr = SimpleNamespace(id=uuid4(), mascota_id=pet_id, activo=False)
-    active_qr = SimpleNamespace(id=uuid4(), mascota_id=pet_id, activo=True)
+    retired_qr = SimpleNamespace(
+        id=uuid4(), mascota_id=pet_id, activo=False, tipo=QRType.FISICO.value
+    )
+    active_qr = SimpleNamespace(
+        id=uuid4(), mascota_id=pet_id, activo=True, tipo=QRType.FISICO.value
+    )
     db = AsyncMock()
     service = QRService(db)
     service.qr_repo.get_by_code = AsyncMock(return_value=retired_qr)

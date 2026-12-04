@@ -12,6 +12,9 @@ __v0_jsx-dev-runtime.ts
 .v0-trash/
 .vercel/
 next.user-config.*
+frontend/test-results/
+frontend/playwright-report/
+QR_PET_Backend/.coverage
 
 # Environment variables
 .env*.local
