@@ -62,6 +62,12 @@ export default function DashboardLayout({
   const isAdminZone = pathname.startsWith('/dashboard/admin')
   const activeNavItems = isAdminZone ? adminNavItems : userNavItems
 
+  useEffect(() => {
+    if (user && isAdminZone && user.rol !== 'admin') {
+      router.replace('/dashboard')
+    }
+  }, [user, isAdminZone, router])
+
   const switchDashboardView = useCallback(() => {
     if (user?.rol !== 'admin') return
 
@@ -112,6 +118,7 @@ export default function DashboardLayout({
   }
 
   if (!user) return null
+  if (isAdminZone && user.rol !== 'admin') return null
 
   const isVeterinarian = user.rol === 'veterinario'
 

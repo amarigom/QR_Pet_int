@@ -75,7 +75,10 @@ export function ProductCard({ item, whatsappPhone, instagramHandle }: ProductCar
   }
 
   return (
-    <div className="group relative flex">
+    <div
+      data-testid={`product-card-${item.name}`}
+      className="group relative flex"
+    >
       {/* Sombreado degradado azul en hover */}
       <div
         aria-hidden="true"
@@ -182,6 +185,7 @@ export function ProductCard({ item, whatsappPhone, instagramHandle }: ProductCar
                     <button
                       key={size}
                       type="button"
+                      data-testid={`size-option-${size}`}
                       disabled={isSingleSize}
                       onClick={() => setSelectedSize(size)}
                       className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition-all ${
@@ -222,6 +226,7 @@ export function ProductCard({ item, whatsappPhone, instagramHandle }: ProductCar
                     <button
                       key={color.name}
                       type="button"
+                      data-testid={`color-option-${color.name}`}
                       disabled={isSingleColor}
                       onClick={() => setSelectedColor(color.name)}
                       title={isSingleColor ? `${color.name} (Color único)` : color.name}
