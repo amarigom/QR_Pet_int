@@ -1,7 +1,7 @@
 # app/models/pet.py
-from sqlalchemy import String, DateTime, ForeignKey, Text, Enum, func
+from sqlalchemy import String, DateTime, ForeignKey, Text, Enum, func, and_
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, foreign, mapped_column, relationship
 from app.models.base import Base
 from app.core.constants import PetStatus, AnimalSpecies
 from datetime import datetime
@@ -11,6 +11,7 @@ import uuid
 if TYPE_CHECKING:
     from app.models.user import User
     from app.models.qr import QRCode
+    from app.models.clinical_study import ClinicalStudy
 
 class Pet(Base):
     __tablename__ = "mascotas"
@@ -25,6 +26,11 @@ class Pet(Base):
         UUID(as_uuid=True), 
         ForeignKey("usuarios.id"), 
         nullable=False
+    )
+    clinical_studies: Mapped[list["ClinicalStudy"]] = relationship(
+        "ClinicalStudy", 
+        back_populates="pet",
+        cascade="all, delete-orphan"
     )
     
     nombre: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -54,9 +60,16 @@ class Pet(Base):
     )
     
     owner: Mapped["User"] = relationship("User", back_populates="pets",lazy="joined")
-    qr_code: Mapped[Optional["QRCode"]] = relationship("QRCode", back_populates="mascota", uselist=False, lazy="joined")
+    qr_code: Mapped[Optional["QRCode"]] = relationship(
+        "QRCode",
+        primaryjoin="and_(Pet.id == foreign(QRCode.mascota_id), QRCode.activo.is_(True))",
+        uselist=False,
+        viewonly=True,
+        lazy="joined",
+    )
     
-
+    clinical_studies = relationship("ClinicalStudy", back_populates="pet")
+    
     def __repr__(self) -> str:
         return f"<Pet(nombre={self.nombre}, especie={self.especie}, estado={self.estado}, created_at={self.created_at},url={self.foto_url})>"
     @property

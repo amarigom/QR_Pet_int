@@ -1,6 +1,6 @@
 import uuid
 from typing import Dict, Any, List
-from fastapi import APIRouter, Depends, Query, HTTPException,status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, HTTPException,status
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,11 +12,32 @@ from app.repositories.scan_repository import ScanRepository
 
 # 2. Core y Seguridad
 from app.core.database import get_db
-from app.api.v1.dependencies import get_current_user, require_admin
+from app.api.v1.dependencies import (
+    get_current_user,
+    require_admin,
+    require_veterinarian,
+)
+from app.models.user import User
+from app.schemas.scan import VeterinarianScanResponse
 from app.services.scan_service import ScanService
 from uuid import UUID
 
 router = APIRouter(prefix="/scans", tags=["Escaneos (Scans)"])
+
+@router.get(
+    "/veterinario/qr/{codigo_qr}",
+    response_model=VeterinarianScanResponse,
+)
+async def get_veterinarian_pet_from_qr(
+    codigo_qr: str,
+    veterinarian: User = Depends(require_veterinarian),
+    db: AsyncSession = Depends(get_db),
+):
+    pet = await ScanService(db).get_veterinarian_pet_from_qr(
+        codigo_qr, veterinarian
+    )
+    return {"pet": pet}
+
 
 @router.post("", response_model=Dict[str, Any], status_code=status.HTTP_201_CREATED)
 async def create_scan(
@@ -34,6 +55,7 @@ async def create_scan(
 async def update_scan(
     scan_id: UUID,
     scan_data: ScanUpdate,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -42,7 +64,7 @@ async def update_scan(
     service = ScanService(db)
     
     
-    updated_scan = await service.update_scan_location(scan_id, scan_data)
+    updated_scan = await service.update_scan_location(scan_id, scan_data, background_tasks)
     
     if not updated_scan:
         raise HTTPException(
@@ -57,11 +79,12 @@ async def update_scan(
 async def update_scan_location(
     scan_id: UUID,
     location_data: ScanLocationUpdate,
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     """Público: guarda las coordenadas GPS del escaneo creado al abrir el QR."""
     service = ScanService(db)
-    return await service.update_scan_location(scan_id, location_data)
+    return await service.update_scan_location(scan_id, location_data, background_tasks)
 
 @router.get("", response_model=PaginatedResponse[ScanLocation])
 async def get_all_scans(

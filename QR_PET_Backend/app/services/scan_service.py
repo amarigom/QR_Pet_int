@@ -3,26 +3,75 @@ from datetime import datetime
 from typing import Dict, Any, List, Optional
 from uuid import UUID
 
-from fastapi import HTTPException, status
-from sqlalchemy import select
+from fastapi import BackgroundTasks, HTTPException, status
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
+from app.core.database import AsyncSessionLocal
 from app.core.exceptions import ResourceNotFoundException
 from app.core.mail import send_scan_notification_email
 from app.models.pet import Pet
 from app.models.qr import QRCode
 from app.models.scan import Scan
-
+from app.models.user import User
 from app.repositories.qr_repository import QRRepository
 from app.repositories.scan_repository import ScanRepository
+from app.repositories.turno_repository import TurnoRepository
 from app.schemas.scan import (
     ScanCreate,
     ScanLocationUpdate,
     ScanResponse,
 )
+from app.services.geocoding import obtener_direccion_reversa
 
-from app.services.geocoding import obtener_direccion_reversa 
+
+async def _procesar_tareas_secundarias_escaneo(
+    scan_id: uuid.UUID,
+    latitud: Optional[float],
+    longitud: Optional[float],
+    enviar_correo: bool,
+    owner_email: Optional[str],
+    owner_nombre: Optional[str],
+    pet_nombre: str,
+    coordenadas_str: str,
+    mensaje: str,
+    telefono: str,
+) -> None:
+    """Corre en background después de responder 200 OK al cliente."""
+    # 1. Geocodificación reversa y guardado diferido con su propia sesión DB
+    if latitud is not None and longitud is not None:
+        try:
+            direccion_real = await obtener_direccion_reversa(latitud, longitud)
+            if direccion_real:
+                async with AsyncSessionLocal() as bg_db:
+                    await bg_db.execute(
+                        update(Scan)
+                        .where(
+                            Scan.id == scan_id,
+                            Scan.latitud == latitud,
+                            Scan.longitud == longitud,
+                        )
+                        .values(direccion_aproximada=direccion_real)
+                    )
+                    await bg_db.commit()
+        except Exception as geo_err:
+            print(f"❌ [GEOCODING BG] Error al obtener dirección: {geo_err}")
+
+    # 2. Envío de correo diferido
+    if enviar_correo and owner_email:
+        try:
+            await send_scan_notification_email(
+                to_email=owner_email,
+                owner_name=owner_nombre,
+                pet_name=pet_nombre,
+                ubicacion_ip=coordenadas_str,
+                mensaje=mensaje,
+                telefono=telefono,
+            )
+            print("✅ [CORREO BG] Notificación enviada exitosamente.")
+        except Exception as mail_err:
+            print(f"❌ [CORREO BG] Error en el envío: {mail_err}")
 
 
 class ScanService:
@@ -32,6 +81,33 @@ class ScanService:
         self.db = db
         self.scan_repo = ScanRepository(db)
         self.qr_repo = QRRepository(db)
+        self.turno_repo = TurnoRepository(db)
+
+    async def get_veterinarian_pet_from_qr(
+        self, codigo_qr: str, veterinarian: User
+    ) -> Pet:
+        stmt = (
+            select(QRCode)
+            .options(joinedload(QRCode.mascota))
+            .where(
+                QRCode.codigo == codigo_qr.strip().upper(),
+                QRCode.activo.is_(True),
+            )
+        )
+        result = await self.db.execute(stmt)
+        qr = result.scalar_one_or_none()
+        if (
+            qr is None
+            or qr.mascota is None
+            or not await self.turno_repo.has_veterinarian_patient(
+                veterinarian.id, qr.mascota.id
+            )
+        ):
+            raise ResourceNotFoundException(
+                "Ficha veterinaria",
+                detail="Mascota no asignada a este veterinario.",
+            )
+        return qr.mascota
 
     async def create_scan(self, scan_data: ScanCreate) -> Dict[str, Any]:
         """Registra un nuevo escaneo a partir del código de un QR."""
@@ -40,14 +116,19 @@ class ScanService:
             raise ResourceNotFoundException(
                 "Código QR", "El código escaneado no existe"
             )
+        if not qr.activo:
+            raise ResourceNotFoundException(
+                "Código QR", "Este código QR está inactivo"
+            )
 
         scan = await self.scan_repo.create(
             qr_id=qr.id, **scan_data.model_dump(exclude={"codigo"})
         )
-        
-        # 🎯 NUEVO: Si el impacto ya trae coordenadas, calculamos la ubicación antes de commitear
+
         if scan.latitud is not None and scan.longitud is not None:
-            scan.direccion_aproximada = await obtener_direccion_reversa(scan.latitud, scan.longitud)
+            scan.direccion_aproximada = await obtener_direccion_reversa(
+                scan.latitud, scan.longitud
+            )
         else:
             scan.direccion_aproximada = "Ubicación aproximada"
 
@@ -61,11 +142,7 @@ class ScanService:
         }
 
     async def process_scan_from_qr(self, codigo_qr: str) -> Dict[str, Any]:
-        """Punto de entrada para el escaneo inicial.
-
-        Busca mascota y dueño.
-        """
-        # Consulta con Eager Loading para evitar el error 500 de Lazy Loading en Async
+        """Punto de entrada para el escaneo inicial. Busca mascota y dueño."""
         stmt = (
             select(QRCode)
             .options(joinedload(QRCode.mascota).joinedload(Pet.owner))
@@ -78,15 +155,17 @@ class ScanService:
         if not qr:
             raise ResourceNotFoundException("Código QR", "QR no encontrado")
 
+        if not qr.activo:
+            raise ResourceNotFoundException(
+                "Código QR", "Este código QR está inactivo"
+            )
+
         if not qr.mascota:
             raise ResourceNotFoundException(
                 "Mascota", "Este QR no tiene una mascota asignada"
             )
 
-        # Crear el registro inicial del escaneo (solo con el ID del QR)
         scan = await self.scan_repo.create(qr_id=qr.id)
-
-        # 🎯 NUEVO: Inicializamos con un mensaje de espera para el GPS preciso en el frontend
         scan.direccion_aproximada = "Esperando coordenadas GPS..."
 
         await self.db.commit()
@@ -125,7 +204,6 @@ class ScanService:
         for key, value in update_data.items():
             setattr(db_scan, key, value)
 
-        # Asegura la asignación explícita de los campos del formulario
         if getattr(data, "mensaje_encontrador", None):
             db_scan.mensaje_encontrador = data.mensaje_encontrador
         if getattr(data, "telefono_encontrador", None):
@@ -142,9 +220,7 @@ class ScanService:
         """Obtiene el historial de escaneos de una mascota específica"""
         offset = (page - 1) * limit
         scans = await self.scan_repo.get_by_mascota(pet_id, limit, offset)
-
-        qr = await self.qr_repo.get_by_mascota(pet_id)
-        total = await self.scan_repo.count_by_qr(qr.id) if qr else 0
+        total = await self.scan_repo.count_by_mascota(pet_id)
 
         return {
             "items": [ScanResponse.model_validate(s) for s in scans],
@@ -157,7 +233,7 @@ class ScanService:
     async def get_all_scans(
         self, page: int = 1, limit: int = 100
     ) -> Dict[str, Any]:
-        """Listado administrativo global. Vuele leyendo directo de Neon sin APIs externas."""
+        """Listado administrativo global. Vuelve leyendo directo de Neon sin APIs externas."""
         offset = (page - 1) * limit
         scans = await self.scan_repo.get_all_with_details(limit, offset)
         total = await self.scan_repo.count()
@@ -201,78 +277,101 @@ class ScanService:
             for s in scans
         ]
 
-    async def update_scan_location(self, scan_id: uuid.UUID, location_data: Any) -> Dict[str, Any]:
-        """Procesa las actualizaciones selectivas de ubicación y datos del formulario."""
-        fields_sent = location_data.model_dump(exclude_unset=True) if hasattr(location_data, "model_dump") else dict(location_data)
-        
-        # 1. El repositorio modifica el objeto en memoria
+    async def update_scan_location(
+        self,
+        scan_id: uuid.UUID,
+        location_data: Any,
+        background_tasks: Optional[BackgroundTasks] = None,
+    ) -> Dict[str, Any]:
+        """Guarda coordenadas/formulario rápido y delega geocoding + email a background."""
+        fields_sent = (
+            location_data.model_dump(exclude_unset=True)
+            if hasattr(location_data, "model_dump")
+            else dict(location_data)
+        )
+
+        # 1. Actualiza en memoria con sus relaciones ya cargadas
         scan_record = await self.scan_repo.update_location_with_relations(
             scan_id=scan_id,
             latitud=fields_sent.get("latitud"),
             longitud=fields_sent.get("longitud"),
             mensaje_encontrador=fields_sent.get("mensaje_encontrador"),
-            telefono_encontrador=fields_sent.get("telefono_encontrador")
+            telefono_encontrador=fields_sent.get("telefono_encontrador"),
         )
 
         if not scan_record:
             raise HTTPException(status_code=404, detail="Registro no encontrado")
 
-        # 2. NUEVO: Si llegaron coordenadas precisas por GPS, actualizamos la dirección física en Neon
-        if (
-            fields_sent.get("latitud") is not None
-            and fields_sent.get("longitud") is not None
-        ):
-            direccion_real = await obtener_direccion_reversa(
-                fields_sent.get("latitud"), fields_sent.get("longitud")
-            )
-            scan_record.direccion_aproximada = direccion_real
+        # 2. Extraemos los datos en memoria ANTES del commit para evitar db.refresh()
+        lat_db = scan_record.latitud
+        lng_db = scan_record.longitud
+        mensaje_db = scan_record.mensaje_encontrador or "No proporcionado"
+        telefono_db = scan_record.telefono_encontrador or "No proporcionado"
 
-        await self.db.commit()
-        await self.db.refresh(scan_record)
-
-        owner = scan_record.qr.mascota.owner if scan_record.qr and scan_record.qr.mascota else None
+        owner = (
+            scan_record.qr.mascota.owner
+            if scan_record.qr and scan_record.qr.mascota
+            else None
+        )
         pet = scan_record.qr.mascota if scan_record.qr else None
 
-        # 3. Evaluación para el disparo de la notificación por correo
-        tiene_mensaje = fields_sent.get("mensaje_encontrador") or scan_record.mensaje_encontrador
-        tiene_telefono = fields_sent.get("telefono_encontrador") or scan_record.telefono_encontrador
+        owner_telefono = owner.telefono if owner else None
+        owner_email = getattr(owner, "email", None) if owner else None
+        owner_nombre = owner.nombre if owner else None
+        pet_nombre = pet.nombre if pet else "Mascota"
 
-        if tiene_mensaje or tiene_telefono:
-            if owner and getattr(owner, "email", None):
-                try:
-                    lat_db = scan_record.latitud
-                    lng_db = scan_record.longitud
-                    coordenadas_str = f"{lat_db}, {lng_db}" if lat_db else "No proporcionada"
+        tiene_mensaje = bool(
+            fields_sent.get("mensaje_encontrador") or scan_record.mensaje_encontrador
+        )
+        tiene_telefono = bool(
+            fields_sent.get("telefono_encontrador")
+            or scan_record.telefono_encontrador
+        )
+        enviar_correo = tiene_mensaje or tiene_telefono
 
-                    await send_scan_notification_email(
-                        to_email="andreamarigomez@gmail.com",
-                        owner_name=owner.nombre,
-                        pet_name=pet.nombre if pet else "Mascota",
-                        ubicacion_ip=coordenadas_str, 
-                        mensaje=scan_record.mensaje_encontrador or "No proporcionado",        
-                        telefono=scan_record.telefono_encontrador or "No proporcionado"     
-                    )
-                    print("✅ [CORREO] Notificación enviada exitosamente con datos guardados.")
-                except Exception as mail_err:
-                    print(f"❌ [CORREO] Error en el envío: {mail_err}")
+        # 3. Única operación de escritura en Neon (sin refresh posterior)
+        await self.db.commit()
+
+        # 4. Encolamos geocoding y correo para que corran después de enviar el response
+        coordenadas_str = (
+            f"{lat_db}, {lng_db}" if lat_db is not None else "No proporcionada"
+        )
+        if background_tasks is not None:
+            background_tasks.add_task(
+                _procesar_tareas_secundarias_escaneo,
+                scan_id=scan_id,
+                latitud=fields_sent.get("latitud"),
+                longitud=fields_sent.get("longitud"),
+                enviar_correo=enviar_correo,
+                owner_email=owner_email,
+                owner_nombre=owner_nombre,
+                pet_nombre=pet_nombre,
+                coordenadas_str=coordenadas_str,
+                mensaje=mensaje_db,
+                telefono=telefono_db,
+            )
         else:
-            print("ℹ️ [TIRO UBICACIÓN] Coordenadas almacenadas. Esperando datos del formulario.")
+            print("ℹ️ [TIRO UBICACIÓN] Coordenadas almacenadas (sin BackgroundTasks).")
 
-        google_maps_url = f"https://www.google.com/maps?q={scan_record.latitud},{scan_record.longitud}" if scan_record.latitud else None
+        google_maps_url = (
+            f"https://www.google.com/maps?q={lat_db},{lng_db}"
+            if lat_db is not None and lng_db is not None
+            else None
+        )
 
         return {
-            "scan_id": str(scan_record.id),
+            "scan_id": str(scan_id),
             "status": "updated",
-            "telefono_dueno": owner.telefono if owner else None,
-            "pet_name": pet.nombre if pet else "Mascota",
+            "telefono_dueno": owner_telefono,
+            "pet_name": pet_nombre,
             "google_maps_url": google_maps_url,
         }
-        
-        
-    
-    async def get_user_latest_scans(self, user_id, limit: int = 100, offset: int = 0):
+
+    async def get_user_latest_scans(
+        self, user_id, limit: int = 100, offset: int = 0
+    ):
         return await self.scan_repo.get_latest_scans_by_user(
-            user_id=user_id, 
-            limit=limit, 
-            offset=offset
+            user_id=user_id,
+            limit=limit,
+            offset=offset,
         )

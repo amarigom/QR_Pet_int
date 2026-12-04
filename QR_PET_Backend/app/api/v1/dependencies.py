@@ -7,6 +7,12 @@ from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from functools import lru_cache
+from app.config import settings
+from app.infrastructure.storage.r2_storage import R2StorageAdapter
+from app.repositories.clinical_study_repository import ClinicalStudyRepository
+from app.services.clinical_study_service import ClinicalStudyService
+
 # 1. Imports de Core y Base de Datos
 from app.core.database import get_db
 from app.core.auth import decode_access_token
@@ -21,12 +27,14 @@ from app.repositories.qr_repository import QRRepository
 from app.repositories.pet_repository import PetRepository
 from app.repositories.pet_vector_repository import PetVectorRepository
 from app.repositories.knowledge_repository import KnowledgeRepository 
+from app.repositories.veterinario_repository import VeterinarioRepository
 
 # 3. Imports de Servicios
 from app.services.admin_service import AdminService
 from app.services.qr_service import QRService 
 from app.services.pet_service import PetService
 from app.services.pgvector_service import VectorStoreService
+from app.services.veterinarian_profile_service import VeterinarianProfileService
 
 # Definimos el esquema de seguridad
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
@@ -148,6 +156,12 @@ async def get_vector_store_service(
     )
 
 
+async def get_veterinarian_profile_service(
+    db: AsyncSession = Depends(get_db),
+) -> VeterinarianProfileService:
+    return VeterinarianProfileService(VeterinarioRepository(db))
+
+
 
 async def get_pet_service(
     db: AsyncSession = Depends(get_db),
@@ -157,3 +171,31 @@ async def get_pet_service(
     
     # Pasamos vector_service en lugar de vector_repo
     return PetService(db=db,pet_repo=pet_repo, vector_service=vector_service)
+
+# =====================================================================
+# DEPENDENCIAS PARA MÓDULO DE ESTUDIOS CLÍNICOS (R2 / S3)
+# =====================================================================
+
+@lru_cache
+def get_storage_adapter() -> R2StorageAdapter:
+    return R2StorageAdapter(
+        bucket_name=settings.R2_BUCKET_NAME,
+        access_key_id=settings.R2_ACCESS_KEY_ID,
+        secret_access_key=settings.R2_SECRET_ACCESS_KEY,
+        account_id=settings.R2_ACCOUNT_ID,
+        endpoint_url=settings.R2_ENDPOINT_URL,
+        region_name="auto" if not settings.R2_ENDPOINT_URL else "us-east-1",
+    )
+
+
+async def get_clinical_study_service(
+    db: AsyncSession = Depends(get_db),
+    storage: R2StorageAdapter = Depends(get_storage_adapter),
+) -> ClinicalStudyService:
+    study_repo = ClinicalStudyRepository(db)
+    pet_repo = PetRepository(db)
+    return ClinicalStudyService(
+        study_repo=study_repo,
+        pet_repo=pet_repo,
+        storage=storage,
+    )
